@@ -4,14 +4,14 @@
   "framework": "pytorch",
   "artifact_path": "models\\pytorch-mlp-v1.pt",
   "scaler_path": "models\\scaler.pkl",
-  "trained_at_utc": "2026-12-17T17:22:30.742321+00:00",
+  "trained_at_utc": "2026-12-17T17:31:24.827929+00:00",
   "dataset": {
     "train_path": "data\\processed\\train.parquet",
     "val_path": "data\\processed\\val.parquet",
     "test_path": "data\\processed\\test.parquet",
     "is_synthetic": false,
     "input_files": [
-      "Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv"
+      "data\\raw\\Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv"
     ],
     "split_strategy": "chronological_capture_order",
     "train_rows": 133848,
@@ -161,7 +161,7 @@
     "random_seed": 42
   },
   "training_summary": {
-    "training_time_s": 23.4009,
+    "training_time_s": 22.1418,
     "epochs_completed": 11,
     "best_epoch": 6,
     "best_val_loss": 0.002084,
@@ -266,8 +266,8 @@
     ],
     "malicious_detection_recall": 0.995697,
     "false_positive_rate_normal": 0.001557,
-    "inference_time_ms": 30.578,
-    "avg_inference_ms_per_flow": 0.000685,
+    "inference_time_ms": 16.143,
+    "avg_inference_ms_per_flow": 0.000362,
     "confusion_matrix": [
       [
         32714,
