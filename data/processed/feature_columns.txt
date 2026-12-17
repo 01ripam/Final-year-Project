@@ -1,6 +1,3 @@
-source_port
-destination_port
-protocol
 flow_duration
 total_fwd_packets
 total_bwd_packets

@@ -89,11 +89,17 @@ class LightGBMClassifier(BaseClassifier):
         if features.ndim == 1:
             features = features.reshape(1, -1)
 
-        # LightGBM predict_proba returns shape (N, num_classes)
-        proba = self.model_.predict_proba(features)
-        
-        # Ensure it returns float64 array
-        return np.asarray(proba, dtype=np.float64)
+        # LightGBM predict_proba returns shape (N, len(self.model_.classes_))
+        raw_proba = np.asarray(self.model_.predict_proba(features), dtype=np.float64)
+        classes = getattr(self.model_, "classes_", None)
+        if classes is not None and (raw_proba.shape[1] != self.num_classes or not np.array_equal(classes, np.arange(self.num_classes))):
+            full_proba = np.zeros((raw_proba.shape[0], self.num_classes), dtype=np.float64)
+            for col_i, cls_id in enumerate(classes):
+                idx = int(cls_id)
+                if 0 <= idx < self.num_classes:
+                    full_proba[:, idx] = raw_proba[:, col_i]
+            return full_proba
+        return raw_proba
 
     @property
     def booster_(self):

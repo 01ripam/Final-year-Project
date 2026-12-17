@@ -154,12 +154,124 @@ class TreeSHAPExplainer(BaseSHAPExplainer):
     """
     SHAP TreeExplainer for LightGBM / XGBoost models.
 
-    Requires the ``shap`` library and a tree-based model object.
-    Falls back to DummySHAPExplainer if SHAP is not available or the
-    model doesn't expose a native tree structure.
+    Uses ``shap.TreeExplainer`` when the ``shap`` package is installed, and
+    otherwise uses LightGBM's native C++ exact TreeSHAP (``pred_contrib=True``).
+    Falls back to DummySHAPExplainer only in Celery worker mode if neither
+    SHAP path is available.
     """
 
     explainer_type = "TreeExplainer"
+
+    @staticmethod
+    def _explain_with_lgbm_native(
+        model: BaseClassifier,
+        inner_model,
+        features: np.ndarray,
+        feature_names: List[str],
+    ) -> Optional[Tuple[Dict[str, float], float, List[str], str]]:
+        """Compute exact TreeSHAP via LightGBM Booster ``pred_contrib=True``."""
+        booster = getattr(inner_model, "booster_", None) or inner_model
+        if not hasattr(booster, "predict"):
+            return None
+        try:
+            contrib = np.asarray(booster.predict(features, pred_contrib=True), dtype=np.float64)
+        except TypeError:
+            return None
+
+        n_features = len(feature_names)
+        expected_cols_per_class = n_features + 1
+        proba = model.predict_proba(features)[0]
+        class_idx = int(np.argmax(proba))
+
+        # Map unified class_idx (0..6) back to LightGBM's internal class slot if subset of classes trained
+        sklearn_model = getattr(model, "model_", None)
+        classes = getattr(sklearn_model, "classes_", None) if sklearn_model is not None else getattr(inner_model, "classes_", None)
+        if classes is not None and class_idx in list(classes):
+            internal_idx = list(classes).index(class_idx)
+        else:
+            internal_idx = class_idx
+
+        n_internal = len(classes) if classes is not None else (contrib.shape[1] // expected_cols_per_class if contrib.ndim == 2 and contrib.shape[1] >= expected_cols_per_class else model.num_classes)
+        if contrib.ndim == 2 and contrib.shape[1] == n_internal * expected_cols_per_class:
+            class_matrix = contrib[0].reshape(n_internal, expected_cols_per_class)
+            vals = class_matrix[internal_idx, :n_features]
+            base_value = float(class_matrix[internal_idx, n_features])
+        elif contrib.ndim == 2 and contrib.shape[1] == expected_cols_per_class:
+            # Binary LightGBM returns (1, n_features + 1) for positive class internal_idx=1
+            vals = contrib[0, :n_features] if internal_idx == 1 else -contrib[0, :n_features]
+            base_value = float(contrib[0, n_features]) if internal_idx == 1 else -float(contrib[0, n_features])
+        elif contrib.ndim == 3 and contrib.shape[1] == expected_cols_per_class:
+            vals = contrib[0, :n_features, internal_idx]
+            base_value = float(contrib[0, n_features, internal_idx])
+        else:
+            return None
+
+        shap_values = {
+            feature_names[i]: float(vals[i])
+            for i in range(n_features)
+        }
+        sorted_features = sorted(
+            shap_values.keys(),
+            key=lambda k: abs(shap_values[k]),
+            reverse=True,
+        )
+        return shap_values, base_value, sorted_features[:10], "TreeExplainer (LightGBM pred_contrib)"
+
+    def explain_exact(
+        self,
+        model: BaseClassifier,
+        features: np.ndarray,
+        feature_names: List[str],
+    ) -> Tuple[Dict[str, float], float, List[str], str]:
+        """
+        Compute genuine TreeSHAP values without falling back to DummySHAPExplainer.
+        Raises RuntimeError if no real TreeSHAP engine is available.
+        """
+        if features.ndim == 1:
+            features = features.reshape(1, -1)
+
+        inner_model = getattr(model, "booster_", None) or getattr(model, "model_", None)
+        if inner_model is None:
+            raise RuntimeError(f"Model {model.name!r} has no .booster_ or .model_ attribute.")
+
+        try:
+            import shap
+
+            explainer = shap.TreeExplainer(inner_model)
+            shap_out = explainer.shap_values(features)
+            proba = model.predict_proba(features)[0]
+            class_idx = int(np.argmax(proba))
+            sklearn_model = getattr(model, "model_", None)
+            classes = getattr(sklearn_model, "classes_", None) if sklearn_model is not None else getattr(inner_model, "classes_", None)
+            internal_idx = list(classes).index(class_idx) if (classes is not None and class_idx in list(classes)) else class_idx
+
+            if isinstance(shap_out, list):
+                vals = shap_out[internal_idx][0]
+                base_value = float(explainer.expected_value[internal_idx])
+            elif isinstance(shap_out, np.ndarray) and shap_out.ndim == 3:
+                vals = shap_out[0, :, internal_idx]
+                exp_val = explainer.expected_value
+                base_value = float(exp_val if np.isscalar(exp_val) else exp_val[internal_idx])
+            else:
+                vals = shap_out[0]
+                exp_val = explainer.expected_value
+                base_value = float(exp_val if np.isscalar(exp_val) else exp_val[0])
+
+            shap_values = {
+                feature_names[i]: float(vals[i])
+                for i in range(len(feature_names))
+            }
+            sorted_features = sorted(
+                shap_values.keys(),
+                key=lambda k: abs(shap_values[k]),
+                reverse=True,
+            )
+            return shap_values, base_value, sorted_features[:10], "TreeExplainer"
+        except ImportError:
+            native = self._explain_with_lgbm_native(model, inner_model, features, feature_names)
+            if native is not None:
+                return native
+            raise RuntimeError("Neither 'shap' library nor LightGBM native pred_contrib is available.")
 
     def explain(
         self,
@@ -168,55 +280,11 @@ class TreeSHAPExplainer(BaseSHAPExplainer):
         feature_names: List[str],
     ) -> Tuple[Dict[str, float], float, List[str]]:
         try:
-            import shap
-
-            # TreeExplainer expects the underlying booster / model object.
-            # BaseClassifier subclasses for LightGBM/XGBoost should expose
-            # a .booster_ or .model_ attribute.
-            inner_model = getattr(model, "booster_", None) or getattr(model, "model_", None)
-            if inner_model is None:
-                logger.warning(
-                    "Model %r has no .booster_ or .model_ attribute — "
-                    "falling back to DummySHAPExplainer.",
-                    model.name,
-                )
-                return DummySHAPExplainer().explain(model, features, feature_names)
-
-            explainer = shap.TreeExplainer(inner_model)
-
-            if features.ndim == 1:
-                features = features.reshape(1, -1)
-
-            shap_out = explainer.shap_values(features)
-
-            # shap_out can be a list (one array per class) or a single array.
-            # For multi-class, take the values corresponding to the predicted class.
-            if isinstance(shap_out, list):
-                # Use the max-probability class
-                proba = model.predict_proba(features)[0]
-                class_idx = int(np.argmax(proba))
-                vals = shap_out[class_idx][0]
-                base_value = float(explainer.expected_value[class_idx])
-            else:
-                vals = shap_out[0]
-                base_value = float(explainer.expected_value) if np.isscalar(explainer.expected_value) else float(explainer.expected_value[0])
-
-            shap_values = {
-                feature_names[i]: float(vals[i])
-                for i in range(len(feature_names))
-            }
-
-            sorted_features = sorted(
-                shap_values.keys(),
-                key=lambda k: abs(shap_values[k]),
-                reverse=True,
+            shap_values, base_value, top_features, explainer_label = self.explain_exact(
+                model, features, feature_names
             )
-
-            return shap_values, base_value, sorted_features[:10]
-
-        except ImportError:
-            logger.warning("shap library not available — falling back to DummySHAPExplainer.")
-            return DummySHAPExplainer().explain(model, features, feature_names)
+            self.explainer_type = explainer_label
+            return shap_values, base_value, top_features
         except Exception:
             logger.exception("TreeExplainer failed — falling back to DummySHAPExplainer.")
             return DummySHAPExplainer().explain(model, features, feature_names)
@@ -233,12 +301,10 @@ def _get_explainer(model: BaseClassifier) -> BaseSHAPExplainer:
     elif any(t in model_cls_name for t in ("lightgbm", "lgbm", "xgboost", "xgb")):
         return TreeSHAPExplainer()
     else:
-        # Future: DeepExplainer for PyTorch models
-        logger.info(
-            "No specialised explainer for %r — using DummySHAPExplainer.",
-            model.__class__.__name__,
+        raise RuntimeError(
+            f"No genuine SHAP explainer available for {model.__class__.__name__!r} without the 'shap' package. "
+            "Refusing to emit pseudo-random DummySHAP values for a trained model."
         )
-        return DummySHAPExplainer()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
